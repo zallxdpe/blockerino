@@ -79,11 +79,20 @@ jobs:
           LOG="$(tail -n 40 gradle-build.log 2>/dev/null | sed ':a;N;$!ba;s/\n/%0A/g')"
           echo "::error title=Gradle log tail::${LOG}"
 
+      # The Gradle output path depends on the ABIs/splits in use, so look for APKs
+      # anywhere under android/ (skipping build intermediates) instead of guessing.
       - name: Collect APKs
         if: steps.gradle.outcome == 'success'
         run: |
           mkdir -p out
-          find android/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -exec cp {} out/ ;
+          find android -type f -name '*.apk' \
+            -not -path '*/intermediates/*' -not -path '*/tmp/*' -not -path '*/.gradle/*' \
+            -print -exec cp {} out/ \;
+          if [ -z "$(ls -A out)" ]; then
+            echo "::error title=No APK produced::assembleRelease reported success but no .apk exists under android/"
+            find android/app/build -maxdepth 3 2>/dev/null | head -60
+            exit 1
+          fi
           ls -lh out
           cd out && sha256sum ./*.apk > SHA256SUMS.txt && cat SHA256SUMS.txt
 
