@@ -64,7 +64,7 @@ jobs:
           echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > android/app/release.keystore
           node .github/scripts/configure-android.js
           echo "::notice title=Release optimization flags::$(grep -hE 'hermesEnabled|newArchEnabled|enableProguardInReleaseBuilds|enableShrinkResourcesInReleaseBuilds|useLegacyPackaging|enableBundleCompression|nonTransitiveRClass|reactNativeArchitectures' android/gradle.properties | paste -sd' | ' -)"
-          echo "::notice title=Packages left in the bundle::$(node -e "const p=require('./package.json');console.log(Object.keys(p.dependencies).length+' runtime deps: '+Object.keys(p.dependencies).join(', '))")"
+          echo "::notice title=Dependencies left in the app::$(node -e "const p=require('./package.json');console.log(Object.keys(p.dependencies).length+' runtime deps: '+Object.keys(p.dependencies).join(', '))")"
 
       - name: Build release APKs
         id: gradle
@@ -105,6 +105,15 @@ jobs:
             echo "== $f =="
             unzip -l "$f" | grep -oE 'lib/[^/]+/' | sort -u || true
           done
+
+      - name: Verify the JS engine packed in the APKs
+        if: steps.gradle.outcome == 'success'
+        run: |
+          magic="$(unzip -p out/app-arm64-v8a-release.apk assets/index.android.bundle 2>/dev/null | od -An -tx1 -N4 | tr -d ' \n')"
+          case "$magic" in
+            c61fbc03|03bc1fc6|bc1fc603) echo "::notice title=JS engine::Hermes bytecode bundle (magic $magic)" ;;
+            *) echo "::warning title=JS engine::bundle magic '$magic' (Hermes bytecode expected)" ;;
+          esac
 
       - name: Upload the APKs as run artifacts
         if: steps.gradle.outcome == 'success'
