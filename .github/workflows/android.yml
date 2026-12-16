@@ -1,4 +1,4 @@
-# Builds installable release APKs for ARM 32-bit (armeabi-v7a) and ARM 64-bit (arm64-v8a).
+# Builds slim, installable release APKs for ARM 32-bit (armeabi-v7a) and ARM 64-bit (arm64-v8a).
 # Each run uploads the APKs as run artifacts and refreshes the rolling "apk-latest" release,
 # so https://github.com/zallxdpe/blockerino/releases/latest always holds the newest build.
 name: Android APK (ARMv7a + ARMv8a)
@@ -57,7 +57,7 @@ jobs:
           echo "project ndkVersion: $NDK_VERSION"
           if [ -n "$NDK_VERSION" ]; then yes | sdkmanager --install "ndk;$NDK_VERSION" || true; fi
 
-      - name: Restrict ABIs to armeabi-v7a + arm64-v8a, wire up release signing
+      - name: Restrict ABIs to armeabi-v7a + arm64-v8a, slim the release build, wire up signing
         run: |
           echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > android/app/release.keystore
           node .github/scripts/configure-android.js
@@ -79,9 +79,20 @@ jobs:
         if: steps.gradle.outcome == 'success'
         run: |
           mkdir -p out
-          find android/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -exec cp {} out/ \;
-          ls -l out
+          find android/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -exec cp {} out/ ;
+          ls -lh out
           cd out && sha256sum ./*.apk > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Report the size of every APK and where it goes
+        if: steps.gradle.outcome == 'success'
+        run: |
+          for f in out/*.apk; do
+            name="$(basename "$f")"
+            size="$(du -m "$f" | cut -f1)MB"
+            split="$(unzip -l "$f" | awk 'NR>3 && NF>=4 { n=$4; s=$1; if (n ~ /^lib/) lib+=s; else if (n ~ /classes.*dex$/) dex+=s; else if (n ~ /index.android.bundle/) js+=s; else if (n ~ /^res/) res+=s; else other+=s } END { printf "lib=%.1fMB dex=%.1fMB js=%.1fMB res=%.1fMB other=%.1fMB", lib/1048576, dex/1048576, js/1048576, res/1048576, other/1048576 }')"
+            biggest="$(unzip -l "$f" | awk 'NR>3 && NF>=4 { print $1" "$4 }' | sort -rn | head -8 | paste -sd'|' -)"
+            echo "::notice title=$name ($size)::$split | biggest: $biggest"
+          done
 
       - name: Show the ABIs packed in each APK
         if: steps.gradle.outcome == 'success'
