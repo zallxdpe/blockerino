@@ -1,226 +1,297 @@
 #!/usr/bin/env node
-/*
- * configure-android.js
+/**
+ * blockerino build tuning (v3)
  *
- * Post-`expo prebuild` tuning so the generated Android project produces a
- * small, installable ARM APK set:
+ * Runs after `npx expo prebuild --clean`, i.e. on a freshly generated native
+ * project, and applies everything the release APK needs:
  *
- *  - native libraries limited to armeabi-v7a (ARM 32-bit) + arm64-v8a (ARM 64-bit)
- *  - one release APK per ABI, plus a universal APK as a fallback
- *  - R8/minify + resource shrinking ON, with broad keep rules for React Native,
- *    Expo modules, reanimated and the codegen'd TurboModule/ViewManager classes
- *  - debug symbols stripped: android.packagingOptions.doNotStrip is removed
- *  - native libraries compressed inside the APK (smaller file to download, the
- *    app extracts them once at install time)
- *  - release APKs signed with the keystore coming from the repo secrets
- *    (ANDROID_KEYSTORE_PATH / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS /
- *     ANDROID_KEY_PASSWORD); when no keystore is found the debug signing config
- *    stays so the build still succeeds
+ *   1. ABI support: armeabi-v7a (ARM 32-bit) + arm64-v8a (ARM 64-bit) only.
+ *   2. Size: R8/ProGuard minify + resource shrinking + PNG crunch, stripped
+ *      native debug symbols, compressed .so files in the APK.
+ *   3. Speed: Hermes as the JS engine (fast start, small memory), new
+ *      architecture (Fabric/TurboModules), React Native build flags, and only
+ *      the resources plus languages the game actually uses.
+ *   4. Release signing from the keystore the workflow writes into android/app.
  *
- * It appends a single extra `android { ... }` block and the keep rules instead
- * of rewriting the Expo/React Native template, so it keeps working when the
- * template changes between SDK versions.
- *
- * Usage: node .github/scripts/configure-android.js
+ * The gradle block is guarded by a marker so running this twice is harmless.
+ * Ganti nilai di KONFIG di bawah kalau mau bereksperimen.
  */
-const fs = require('fs');
-const path = require('path');
+const fs = require("fs");
+const path = require("path");
 
-const ABIS = ['armeabi-v7a', 'arm64-v8a'];
-const root = path.resolve(__dirname, '..', '..');
-const androidDir = path.join(root, 'android');
-const gradlePropsPath = path.join(androidDir, 'gradle.properties');
-const appGradlePath = path.join(androidDir, 'app', 'build.gradle');
-const proguardPath = path.join(androidDir, 'app', 'proguard-rules.pro');
-const keystorePath = process.env.ANDROID_KEYSTORE_PATH || path.join(androidDir, 'app', 'release.keystore');
-const hasKeystore = fs.existsSync(keystorePath);
-const hasKeystoreSecrets = Boolean(process.env.ANDROID_KEYSTORE_PASSWORD && process.env.ANDROID_KEY_PASSWORD);
+const KONFIG = {
+  abis: ["armeabi-v7a", "arm64-v8a"],
+  // Bahasa resource native yang disisakan (aplikasi ini cuma butuh Inggris,
+  // dan "in" = Indonesia supaya teks sistem tetap enak dibaca).
+  resConfigs: ["en", "in"],
+  minify: true,
+  shrinkResources: true,
+  useLegacyPackaging: true, // .so dikompres di dalam APK -> APK jauh lebih kecil
+  bundleCompression: false, // JS bundle dibiarkan utuh -> cold start lebih cepat
+  pngCrunch: true,
+};
 
-const GRADLE_MARKER = '// >>> blockerino build tuning (configure-android.js)';
-const PROGUARD_MARKER = '# >>> blockerino keep rules (configure-android.js)';
+const GRADLE_MARKER = "// >>> blockerino build tuning (configure-android.js)";
+const PROGUARD_MARKER = "# >>> blockerino keep rules (configure-android.js)";
 
-function read(file, hint) {
-  if (!fs.existsSync(file)) {
-    throw new Error('missing file: ' + file + (hint ? ' (' + hint + ')' : ''));
+function pickAndroidDir() {
+  const candidates = [
+    process.env.ANDROID_PROJECT_DIR,
+    path.resolve(process.cwd(), "android"),
+    path.resolve(__dirname, "..", "..", "android"),
+  ].filter(Boolean);
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, "app", "build.gradle"))) return dir;
   }
-  return fs.readFileSync(file, 'utf8');
+  throw new Error(
+    "android/app/build.gradle not found; run `npx expo prebuild --platform android` first",
+  );
 }
 
-/* Rewrite scalar `key=value` lines: `sets` replaces or adds, `drops` removes. */
-function rewriteProperties(content, sets, drops) {
-  const pending = new Map(Object.entries(sets));
-  const dropSet = new Set(drops || []);
-  const kept = [];
-  for (const line of content.split('\n')) {
-    const eq = line.indexOf('=');
-    const key = eq > 0 && !line.trimStart().startsWith('#') ? line.slice(0, eq).trim() : '';
-    if (dropSet.has(key)) continue;
-    if (pending.has(key)) {
-      kept.push(key + '=' + pending.get(key));
-      pending.delete(key);
-      continue;
+function readGradleProperties(file) {
+  const map = new Map();
+  if (fs.existsSync(file)) {
+    for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+      const match = /^([^#!\s][^=]*)=(.*)$/.exec(line.trim());
+      if (match) map.set(match[1].trim(), match[2]);
     }
-    kept.push(line);
   }
-  while (kept.length && kept[kept.length - 1].trim() === '') kept.pop();
-  for (const entry of pending) kept.push(entry[0] + '=' + entry[1]);
-  kept.push('');
-  return kept.join('\n');
+  return map;
 }
 
-/* 1. gradle.properties: ABI list, R8 + resource shrinking, lib compression, no unstripped symbols */
-const props = rewriteProperties(
-  read(gradlePropsPath, 'run "npx expo prebuild -p android" first'),
-  {
-    reactNativeArchitectures: ABIS.join(','),
-    'android.enableProguardInReleaseBuilds': 'true',
-    'android.enableShrinkResourcesInReleaseBuilds': 'true',
-    'android.enablePngCrunchInReleaseBuilds': 'true',
-    'expo.useLegacyPackaging': 'true',
-  },
-  ['android.packagingOptions.doNotStrip']
-);
-fs.writeFileSync(gradlePropsPath, props);
+function applyGradleProperties(file) {
+  const props = readGradleProperties(file);
 
-/* 2. app/build.gradle: ABI filters + per-ABI splits + compression + release build type */
-const gradle = read(appGradlePath, 'run "npx expo prebuild -p android" first');
-if (!gradle.includes(GRADLE_MARKER)) {
-  const abiList = ABIS.map((abi) => '"' + abi + '"').join(', ');
-  const signing = hasKeystore
-    ? [
-        '',
-        '    signingConfigs {',
-        '        release {',
-        '            storeFile file(' + JSON.stringify(keystorePath) + ')',
-        '            storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")',
-        '            keyAlias System.getenv("ANDROID_KEY_ALIAS") ?: "blockerino"',
-        '            keyPassword System.getenv("ANDROID_KEY_PASSWORD")',
-        '        }',
-        '    }',
-        '',
-      ].join('\n')
-    : '';
-  const tuning = [
-    '',
-    GRADLE_MARKER,
-    'android {',
-    '    defaultConfig {',
-    '        // ARM 32-bit + ARM 64-bit only (no x86 / x86_64)',
-    '        ndk {',
-    '            abiFilters ' + abiList,
-    '        }',
-    '    }',
-    '',
-    '    // one APK per ABI, plus a universal APK as a fallback',
-    '    splits {',
-    '        abi {',
-    '            reset()',
-    '            enable true',
-    '            universalApk true',
-    '            include ' + abiList,
-    '        }',
-    '    }',
-    '',
-    '    packaging {',
-    '        jniLibs {',
-    '            // compress the native libraries: smaller file to download,',
-    '            // the app extracts them once at install time',
-    '            useLegacyPackaging = true',
-    '        }',
-    '    }',
-    signing,
-    '    buildTypes {',
-    '        release {',
-    hasKeystore
-      ? '            signingConfig signingConfigs.release'
-      : '            // no keystore found: keep the debug signing config',
-    '            minifyEnabled true',
-    '            shrinkResources true',
-    '            proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"',
-    '            ndk {',
-    '                // never ship unstripped debug symbols in a release APK',
-    '                debugSymbolLevel = "none"',
-    '            }',
-    '        }',
-    '    }',
-    '}',
-    '',
-  ].join('\n');
-  fs.writeFileSync(appGradlePath, gradle.trimEnd() + '\n' + tuning);
+  // Nilai yang dipaksa supaya build-nya konsisten.
+  props.set("hermesEnabled", "true");
+  props.set("newArchEnabled", "true");
+  props.set("reactNativeArchitectures", KONFIG.abis.join(","));
+  props.set("android.enableProguardInReleaseBuilds", String(KONFIG.minify));
+  props.set("android.enableShrinkResourcesInReleaseBuilds", String(KONFIG.shrinkResources));
+  props.set("android.enablePngCrunchInReleaseBuilds", String(KONFIG.pngCrunch));
+  props.set("expo.useLegacyPackaging", String(KONFIG.useLegacyPackaging));
+  props.set("expo.enableBundleCompression", String(KONFIG.bundleCompression));
+  // R class & resource optimization: R class lebih kecil, resource mati dibuang.
+  props.set("android.nonTransitiveRClass", "true");
+  props.set("android.enableResourceOptimizations", "true");
+  // Build lebih cepat, APK tetap sama.
+  props.set("org.gradle.parallel", "true");
+  props.set("org.gradle.caching", "true");
+
+  // Dibuang: properti ini menahan symbol native sehingga APK jadi besar.
+  props.delete("android.packagingOptions.doNotStrip");
+
+  const lines = [];
+  const header = [
+    "# Generated by expo prebuild and then tuned by .github/scripts/configure-android.js.",
+    "# Do not edit android/ by hand: the native project is regenerated on every build.",
+  ];
+  for (const key of [...props.keys()].sort()) {
+    lines.push(`${key}=${props.get(key)}`);
+  }
+  fs.writeFileSync(file, [...header, ...lines, ""].join("\n"));
+
+  const written = readGradleProperties(file);
+  const expected = {
+    hermesEnabled: "true",
+    newArchEnabled: "true",
+    reactNativeArchitectures: KONFIG.abis.join(","),
+    "expo.useLegacyPackaging": String(KONFIG.useLegacyPackaging),
+  };
+  for (const [key, value] of Object.entries(expected)) {
+    if (written.get(key) !== value) {
+      throw new Error(`gradle.properties check failed: ${key} is ${written.get(key)}, expected ${value}`);
+    }
+  }
+  return written;
 }
 
-/* 3. app/proguard-rules.pro: the keeps R8 must not break */
-if (!fs.existsSync(proguardPath)) fs.writeFileSync(proguardPath, '');
-const rules = fs.readFileSync(proguardPath, 'utf8');
-if (!rules.includes(PROGUARD_MARKER)) {
-  const keepRules = [
-    '',
-    PROGUARD_MARKER,
-    '# keep stack traces readable',
-    '-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,Exceptions,SourceFile,LineNumberTable',
-    '',
-    '# React Native core, JNI bridge, SoLoader, Hermes',
-    '-keep class com.facebook.react.** { *; }',
-    '-keep class com.facebook.jni.** { *; }',
-    '-keep class com.facebook.soloader.** { *; }',
-    '-keep class com.facebook.hermes.** { *; }',
-    '-keep class com.facebook.proguard.annotations.** { *; }',
-    '-keep class com.facebook.yoga.** { *; }',
-    '-keep class com.facebook.fbreact.** { *; }',
-    '-keep class com.facebook.react.turbomodule.** { *; }',
-    '',
-    '# reanimated / gesture handler',
-    '-keep class com.swmansion.** { *; }',
-    '-keep class com.swmansion.reanimated.** { *; }',
-    '-keep class com.swmansion.gesturehandler.** { *; }',
-    '',
-    '# Expo modules',
-    '-keep class expo.** { *; }',
-    '-keep class expo.modules.** { *; }',
-    '-keep class host.exp.exponent.** { *; }',
-    '',
-    '# community native modules',
-    '-keep class com.reactnativecommunity.** { *; }',
-    '-keep class org.unimodules.** { *; }',
-    '',
-    '# this app',
-    '-keep class com.zallxdpe.blockerino.** { *; }',
-    '',
-    '# classes the bridge and codegen look up by reflection',
-    '-keep class * implements com.facebook.react.bridge.NativeModule { *; }',
-    '-keep class * implements com.facebook.react.bridge.JavaScriptModule { *; }',
-    '-keep class * extends com.facebook.react.bridge.BaseJavaModule { *; }',
-    '-keep class * extends com.facebook.react.bridge.ReactContextBaseJavaModule { *; }',
-    '-keep class * extends com.facebook.react.bridge.ReactContext { *; }',
-    '-keep class * extends com.facebook.react.ReactActivity { *; }',
-    '-keep class * extends com.facebook.react.ReactApplication { *; }',
-    '-keep class * extends com.facebook.react.ReactInstanceManager { *; }',
-    '-keep class * extends com.facebook.react.uimanager.ViewManager { *; }',
-    '-keepclassmembers class * {',
-    '    @com.facebook.react.bridge.ReactMethod <methods>;',
-    '    @com.facebook.react.module.annotations.ReactModule <methods>;',
-    '}',
-    '-keepnames class * implements com.facebook.react.bridge.NativeModule',
-    '',
-    '# libraries that reference classes shipped elsewhere',
-    '-dontwarn com.facebook.**',
-    '-dontwarn expo.**',
-    '-dontwarn com.swmansion.**',
-    '-dontwarn org.unimodules.**',
-    '-dontwarn com.reactnativecommunity.**',
-    '-dontwarn okhttp3.**',
-    '-dontwarn okio.**',
-    '-dontwarn javax.annotation.**',
-    '-dontwarn kotlin.**',
-    '-dontwarn kotlinx.**',
-    '',
-  ].join('\n');
-  fs.writeFileSync(proguardPath, rules.trimEnd() + '\n' + keepRules);
+const GRADLE_BLOCK = `${GRADLE_MARKER}
+android {
+    defaultConfig {
+        ndk {
+            abiFilters ${KONFIG.abis.map((abi) => `"${abi}"`).join(", ")}
+        }
+        // Resource native untuk bahasa lain tidak pernah dipakai game ini.
+        resConfigs ${KONFIG.resConfigs.map((l) => `"${l}"`).join(", ")}
+        // Hanya dua varian CPU yang kita kirimkan ke pemain.
+    }
+
+    splits {
+        abi {
+            reset()
+            enable true
+            universalApk true
+            include ${KONFIG.abis.map((abi) => `"${abi}"`).join(", ")}
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = ${KONFIG.useLegacyPackaging}
+        }
+        resources {
+            excludes += [
+                "META-INF/*.kotlin_module",
+                "META-INF/DEPENDENCIES",
+                "META-INF/LICENSE",
+                "META-INF/LICENSE.txt",
+                "META-INF/NOTICE",
+                "META-INF/NOTICE.txt",
+                "META-INF/AL2.0",
+                "META-INF/LGPL2.1",
+                "META-INF/*.version",
+                "META-INF/gradle/incremental.annotation.processors",
+                "DebugProbesKt.bin",
+                "kotlin-tooling-metadata.json"
+            ]
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled ${KONFIG.minify}
+            shrinkResources ${KONFIG.shrinkResources}
+            proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"
+            ndk {
+                // Symbol native tidak ikut ke APK; kalau butuh crash log detail,
+                // ubah ke "symbol_table" saat debugging.
+                debugSymbolLevel = "none"
+            }
+        }
+    }
 }
 
-console.log('[configure-android] ABIs: ' + ABIS.join(', ') + ' (one APK per ABI + universal fallback)');
-console.log('[configure-android] release: minifyEnabled + shrinkResources on, symbols stripped, native libs compressed');
-console.log('[configure-android] release signing: ' + (hasKeystore ? 'keystore ' + keystorePath : 'debug keystore (no keystore found)'));
-if (hasKeystore && !hasKeystoreSecrets) {
-  console.warn('[configure-android] keystore found but ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_PASSWORD are not set');
+// Dev-only tooling maupun modul OTA tidak pernah ikut ke APK release.
+configurations.all {
+    exclude group: "expo.modules", module: "expo-dev-client"
+    exclude group: "expo.modules", module: "expo-dev-launcher"
+    exclude group: "expo.modules", module: "expo-dev-menu"
+    exclude group: "expo.modules", module: "expo-updates"
 }
+
+// Signing release dari keystore yang disiapkan workflow (tidak pernah di repo).
+if (System.getenv("ANDROID_KEYSTORE_PASSWORD") != null) {
+    android {
+        signingConfigs {
+            release {
+                storeFile file(System.getenv("ANDROID_KEYSTORE_PATH") ?: "release.keystore")
+                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+            }
+        }
+        buildTypes {
+            release {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+}
+`;
+
+function appendGradleBlock(file) {
+  const current = fs.readFileSync(file, "utf8");
+  if (current.includes(GRADLE_MARKER)) return false;
+  fs.writeFileSync(file, `${current.trimEnd()}\n\n${GRADLE_BLOCK}`);
+  return true;
+}
+
+// R8 agresif tapi tetap aman: semua pintu masuk React Native, Expo, reanimated,
+// gesture-handler, DnD, async-storage dan kode aplikasi tetap dipertahankan.
+const KEEP_RULES = `${PROGUARD_MARKER}
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
+
+# React Native / Hermes / New Architecture
+-keep,allowobfuscation @interface com.facebook.proguard.annotations.DoNotStrip
+-keep,allowobfuscation @interface com.facebook.proguard.annotations.KeepGettersAndSetters
+-keep @com.facebook.proguard.annotations.DoNotStrip class *
+-keepclassmembers class * {
+    @com.facebook.proguard.annotations.DoNotStrip <fields>;
+    @com.facebook.proguard.annotations.DoNotStrip <methods>;
+}
+-keepclassmembers @com.facebook.proguard.annotations.KeepGettersAndSetters class * {
+    void set*(***);
+    *** get*();
+}
+-keep class com.facebook.react.** { *; }
+-keep class com.facebook.hermes.** { *; }
+-keep class com.facebook.jni.** { *; }
+-keep class com.facebook.yoga.** { *; }
+-keep class com.facebook.fbreact.** { *; }
+-keep class * extends com.facebook.react.bridge.NativeModule { *; }
+-keep class * extends com.facebook.react.bridge.BaseJavaModule { *; }
+-keep class * extends com.facebook.react.bridge.ReactContextBaseJavaModule { *; }
+-keep class * extends com.facebook.react.bridge.JavaScriptModule { *; }
+-keep class * extends com.facebook.react.uimanager.ViewManager { *; }
+-keep class * extends com.facebook.react.ReactActivity { *; }
+-keep class * extends com.facebook.react.ReactApplication { *; }
+-keepclassmembers class * { @com.facebook.react.bridge.ReactMethod <methods>; }
+-keepclassmembers class * { @com.facebook.react.uimanager.annotations.ReactProp <methods>; }
+-keepclassmembers class * { @com.facebook.react.uimanager.annotations.ReactPropGroup <methods>; }
+-keepclassmembers class * { @com.facebook.react.uimanager.UIProp <fields>; }
+
+# Expo / unimodules
+-keep class expo.** { *; }
+-keep class expo.modules.** { *; }
+-keep class host.exp.exponent.** { *; }
+-keep class org.unimodules.** { *; }
+
+# Native modules the game actually uses
+-keep class com.swmansion.** { *; }
+-keep class com.reanimated.** { *; }
+-keep class com.reactnativecommunity.** { *; }
+-keep class com.facebook.react.views.** { *; }
+
+# App code
+-keep class com.zallxdpe.blockerino.** { *; }
+
+# Library noise that R8 does not need to complain about
+-dontwarn com.facebook.**
+-dontwarn expo.**
+-dontwarn com.swmansion.**
+-dontwarn org.unimodules.**
+-dontwarn kotlin.**
+-dontwarn kotlinx.**
+-dontwarn org.jetbrains.**
+-dontwarn javax.annotation.**
+-dontwarn okhttp3.**
+-dontwarn okio.**
+`;
+
+function writeProguardRules(file) {
+  const existing = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  if (existing.includes(PROGUARD_MARKER)) return false;
+  fs.writeFileSync(file, `${existing.trimEnd()}\n\n${KEEP_RULES}`);
+  return true;
+}
+
+(function main() {
+  const androidDir = pickAndroidDir();
+  const appGradle = path.join(androidDir, "app", "build.gradle");
+  const gradleProperties = path.join(androidDir, "gradle.properties");
+  const proguardRules = path.join(androidDir, "app", "proguard-rules.pro");
+
+  const gradlePatched = appendGradleBlock(appGradle);
+  const rulesPatched = writeProguardRules(proguardRules);
+  const props = applyGradleProperties(gradleProperties);
+
+  const report = [
+    `android project: ${androidDir}`,
+    `gradle block appended: ${gradlePatched}`,
+    `proguard keep rules written: ${rulesPatched}`,
+    `ABIs: ${props.get("reactNativeArchitectures")}`,
+    `Hermes: ${props.get("hermesEnabled")}`,
+    `new architecture: ${props.get("newArchEnabled")}`,
+    `R8/minify: ${props.get("android.enableProguardInReleaseBuilds")}`,
+    `resource shrink: ${props.get("android.enableShrinkResourcesInReleaseBuilds")}`,
+    `compressed native libs: ${props.get("expo.useLegacyPackaging")}`,
+    `bundle compression: ${props.get("expo.enableBundleCompression")}`,
+    `operator white-list proguard rules: ${KEEP_RULES.split("\n").length} lines`,
+  ];
+  console.log(report.join("\n"));
+
+  if (!gradlePatched || !rulesPatched) {
+    console.log("note: tuning was already applied, nothing changed");
+  }
+})();
