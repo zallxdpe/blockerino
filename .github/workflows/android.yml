@@ -45,8 +45,10 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
+      # npm install (not ci) on purpose: unused dependencies get removed from
+      # package.json between builds, and npm keeps the lockfile in step by itself.
       - name: Install JS dependencies
-        run: npm ci --no-audit --no-fund
+        run: npm install --no-audit --no-fund
 
       - name: Generate the native Android project
         run: npx expo prebuild --platform android --no-install --clean
@@ -57,10 +59,12 @@ jobs:
           echo "project ndkVersion: $NDK_VERSION"
           if [ -n "$NDK_VERSION" ]; then yes | sdkmanager --install "ndk;$NDK_VERSION" || true; fi
 
-      - name: Restrict ABIs to armeabi-v7a + arm64-v8a, slim the release build, wire up signing
+      - name: Restrict ABIs to armeabi-v7a + arm64-v8a, slim and optimize the release build, wire up signing
         run: |
           echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > android/app/release.keystore
           node .github/scripts/configure-android.js
+          echo "::notice title=Release optimization flags::$(grep -hE 'hermesEnabled|newArchEnabled|enableProguardInReleaseBuilds|enableShrinkResourcesInReleaseBuilds|useLegacyPackaging|enableBundleCompression|nonTransitiveRClass|reactNativeArchitectures' android/gradle.properties | paste -sd' | ' -)"
+          echo "::notice title=Packages left in the bundle::$(node -e "const p=require('./package.json');console.log(Object.keys(p.dependencies).length+' runtime deps: '+Object.keys(p.dependencies).join(', '))")"
 
       - name: Build release APKs
         id: gradle
@@ -83,7 +87,7 @@ jobs:
           ls -lh out
           cd out && sha256sum ./*.apk > SHA256SUMS.txt && cat SHA256SUMS.txt
 
-      - name: Report the size of every APK and where it goes
+      - name: Report the size of every APK and what is inside it
         if: steps.gradle.outcome == 'success'
         run: |
           for f in out/*.apk; do
